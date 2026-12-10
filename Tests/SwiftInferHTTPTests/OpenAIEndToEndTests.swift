@@ -5,6 +5,25 @@ import SwiftInfer
 import FoundationNetworking
 #endif
 
+/// Shared helper: classic dataTask wrapped for async/await - works on both
+/// Apple Foundation and Linux corelibs Foundation (Swift 5.9).
+private func performRequest(_ request: URLRequest) async throws -> (Data, HTTPURLResponse) {
+    try await withCheckedThrowingContinuation { cont in
+        let task = URLSession.shared.dataTask(with: request) { data, response, error in
+            if let error {
+                cont.resume(throwing: error)
+                return
+            }
+            guard let data, let http = response as? HTTPURLResponse else {
+                cont.resume(throwing: URLError(.badServerResponse))
+                return
+            }
+            cont.resume(returning: (data, http))
+        }
+        task.resume()
+    }
+}
+
 /// The parser contract: Content-Length bodies, Connection: close semantics.
 final class HTTPParserTests: XCTestCase {
     func testParsesSimpleGet() {
@@ -42,38 +61,40 @@ final class HTTPParserTests: XCTestCase {
 
 /// End-to-end through the real server: routing, contract shapes, SSE.
 final class OpenAIEndToEndTests: XCTestCase {
-    private func makeServer() throws -> (HTTPServer, UInt16) {
+    private func makeServer() -> HTTPServer {
         let engine = MockEngine(modelName: "mock", reply: "swift infer works")
-        let server = HTTPServer { request in
+        return HTTPServer { request in
             await OpenAIHandler(engine: engine).route(request)
         }
-        return (server, 0) // port resolved after start
     }
 
     func testHealthAndModelsAndChatCompletion() async throws {
-        let (server, _) = try makeServer()
+        let server = makeServer()
         let port = try await server.start(port: 0)
         defer { server.stop() }
 
         // /health
-        let health = try await URLSession.shared.data(from: URL(string: "http://127.0.0.1:\(port)/health")!).0
+        var request = URLRequest(url: URL(string: "http://127.0.0.1:\(port)/health")!)
+        let (health, healthResp) = try await performRequest(request)
+        XCTAssertEqual(healthResp.statusCode, 200)
         let healthJSON = try XCTUnwrap(JSONSerialization.jsonObject(with: health) as? [String: Any])
         XCTAssertEqual(healthJSON["status"] as? String, "ok")
 
         // /v1/models
-        let models = try await URLSession.shared.data(from: URL(string: "http://127.0.0.1:\(port)/v1/models")!).0
+        request = URLRequest(url: URL(string: "http://127.0.0.1:\(port)/v1/models")!)
+        let (models, _) = try await performRequest(request)
         let modelsJSON = try XCTUnwrap(JSONSerialization.jsonObject(with: models) as? [String: Any])
         XCTAssertEqual(modelsJSON["object"] as? String, "list")
         let items = try XCTUnwrap(modelsJSON["data"] as? [[String: Any]])
         XCTAssertEqual(items.first?["id"] as? String, "mock")
 
         // POST /v1/chat/completions (non-stream): full OpenAI shape
-        var request = URLRequest(url: URL(string: "http://127.0.0.1:\(port)/v1/chat/completions")!)
+        request = URLRequest(url: URL(string: "http://127.0.0.1:\(port)/v1/chat/completions")!)
         request.httpMethod = "POST"
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         request.httpBody = Data(#"{"model":"mock","messages":[{"role":"user","content":"hello"}]}"#.utf8)
-        let (data, response) = try await URLSession.shared.data(for: request)
-        XCTAssertEqual((response as? HTTPURLResponse)?.statusCode, 200)
+        let (data, response) = try await performRequest(request)
+        XCTAssertEqual(response.statusCode, 200)
         let json = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
         XCTAssertEqual(json["object"] as? String, "chat.completion")
         let choices = try XCTUnwrap(json["choices"] as? [[String: Any]])
@@ -85,30 +106,32 @@ final class OpenAIEndToEndTests: XCTestCase {
     }
 
     func testStreamingSSE() async throws {
-        let (server, _) = try makeServer()
+        let server = makeServer()
         let port = try await server.start(port: 0)
         defer { server.stop() }
 
-        var request = URLRequest(url: URL(string: "http://127.0.0.1:\(port)/v1/chat/completions")!)
-        request.httpMethod = "POST"
-        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        request.httpBody = Data(#"{"model":"mock","stream":true,"messages":[{"role":"user","content":"hello"}]}"#.utf8)
+        let request = URLRequest(url: URL(string: "http://127.0.0.1:\(port)/v1/chat/completions")!)
+        var streamRequest = request
+        streamRequest.httpMethod = "POST"
+        streamRequest.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        streamRequest.httpBody = Data(#"{"model":"mock","stream":true,"messages":[{"role":"user","content":"hello"}]}"#.utf8)
 
-        let (bytes, response) = try await URLSession.shared.bytes(for: request)
-        XCTAssertEqual((response as? HTTPURLResponse)?.statusCode, 200)
+        // The server delimits SSE by connection close, so one dataTask read
+        // yields the complete stream.
+        let (data, response) = try await performRequest(streamRequest)
+        XCTAssertEqual(response.statusCode, 200)
+        let body = String(decoding: data, as: UTF8.self)
 
-        var lines: [String] = []
-        for try await line in bytes.lines {
-            lines.append(line)
-        }
-
-        // Contract: multiple data: chunks, a final one with finish_reason stop, then [DONE].
-        let dataLines = lines.filter { $0.hasPrefix("data: ") }
-        XCTAssertGreaterThan(dataLines.count, 2)
-        XCTAssertTrue(lines.contains { $0.contains("chat.completion.chunk") })
-        XCTAssertEqual(dataLines.last, "data: [DONE]")
+        // Contract: chunks, a final one with finish_reason stop, then [DONE].
+        XCTAssertTrue(body.contains("chat.completion.chunk"))
+        XCTAssertTrue(body.contains("\"finish_reason\":\"stop\""))
+        XCTAssertTrue(body.hasSuffix("data: [DONE]\n\n"))
 
         // Concatenated deltas reconstruct the full reply.
+        let dataLines = body.components(separatedBy: "\n").filter { $0.hasPrefix("data: ") }
+        XCTAssertGreaterThan(dataLines.count, 2)
+        XCTAssertEqual(dataLines.last, "data: [DONE]")
+
         let contents = dataLines.dropLast().compactMap { line -> String? in
             guard line.contains("chat.completion.chunk"),
                   let obj = try? JSONSerialization.jsonObject(with: Data(line.dropFirst(6).utf8)) as? [String: Any],
@@ -120,19 +143,19 @@ final class OpenAIEndToEndTests: XCTestCase {
     }
 
     func testUnknownRouteIs404() async throws {
-        let (server, _) = try makeServer()
+        let server = makeServer()
         let port = try await server.start(port: 0)
         defer { server.stop() }
 
         var request = URLRequest(url: URL(string: "http://127.0.0.1:\(port)/nope")!)
         request.httpMethod = "POST"
         request.httpBody = Data("{}".utf8)
-        let (_, response) = try await URLSession.shared.data(for: request)
-        XCTAssertEqual((response as? HTTPURLResponse)?.statusCode, 404)
+        let (_, response) = try await performRequest(request)
+        XCTAssertEqual(response.statusCode, 404)
     }
 
     func testBadMessagesAre400() async throws {
-        let (server, _) = try makeServer()
+        let server = makeServer()
         let port = try await server.start(port: 0)
         defer { server.stop() }
 
@@ -140,7 +163,7 @@ final class OpenAIEndToEndTests: XCTestCase {
         request.httpMethod = "POST"
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         request.httpBody = Data(#"{"messages":[]}"#.utf8)
-        let (_, response) = try await URLSession.shared.data(for: request)
-        XCTAssertEqual((response as? HTTPURLResponse)?.statusCode, 400)
+        let (_, response) = try await performRequest(request)
+        XCTAssertEqual(response.statusCode, 400)
     }
 }
