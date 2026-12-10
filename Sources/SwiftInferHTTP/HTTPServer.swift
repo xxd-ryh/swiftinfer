@@ -297,12 +297,12 @@ public final class HTTPServer: @unchecked Sendable {
         // Read back the bound port (supports port: 0).
         var bound = sockaddr_in()
         var boundLen = socklen_t(MemoryLayout<sockaddr_in>.size)
-        let actualPort: UInt16 = withUnsafeMutablePointer(to: &bound) { ptr in
+        let sockResult = withUnsafeMutablePointer(to: &bound) { ptr in
             ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sa in
                 getsockname(fd, sa, &boundLen)
             }
-            return UInt16(bigEndian: bound.sin_port)
         }
+        let actualPort: UInt16 = sockResult == 0 ? UInt16(bigEndian: bound.sin_port) : port
 
         server.listenFD = fd
         server.running = true
