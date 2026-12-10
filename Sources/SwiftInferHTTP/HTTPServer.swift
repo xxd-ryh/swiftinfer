@@ -1,5 +1,13 @@
 import Foundation
+#if os(macOS)
 import Network
+#elseif canImport(Glibc)
+import Glibc
+#else
+import Darwin.C
+#endif
+
+// MARK: - Shared wire types
 
 /// A parsed HTTP/1.1 request (subset: method, path, headers, body).
 public struct HTTPRequest: Sendable {
@@ -56,116 +64,27 @@ public struct HTTPResponse: Sendable {
     }
 }
 
-/// Write-side handle for streaming responses (SSE). The connection stays
-/// open until the handler returns; no Content-Length is sent, the response
-/// is delimited by connection close (`Connection: close` is set for you).
-public final class StreamingWriter: @unchecked Sendable {
-    let connection: NWConnection
-    let queue: DispatchQueue
+/// Write-side handle for streaming responses (SSE). Implementations write
+/// raw bytes; the response is delimited by connection close.
+public protocol ResponseWriter: AnyObject, Sendable {
+    func write(_ data: Data) async throws
+}
 
-    init(connection: NWConnection, queue: DispatchQueue) {
-        self.connection = connection
-        self.queue = queue
-    }
-
+extension ResponseWriter {
     public func write(_ text: String) async throws {
         try await write(Data(text.utf8))
-    }
-
-    public func write(_ data: Data) async throws {
-        try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
-            connection.send(content: data, completion: .contentProcessed { error in
-                if let error { cont.resume(throwing: error) } else { cont.resume() }
-            })
-        }
     }
 }
 
 /// What a route can answer with: a complete response, or a stream.
 public enum ResponseAction: Sendable {
     case complete(HTTPResponse)
-    case stream(status: Int, write: @Sendable (StreamingWriter) async throws -> Void)
+    case stream(status: Int, write: @Sendable (ResponseWriter) async throws -> Void)
 }
 
-/// Minimal HTTP/1.1 server on Apple's Network.framework - zero third-party
-/// dependencies, one request per connection (`Connection: close`). Deliberate
-/// scope: a local inference endpoint talks to one client at a time; SDKs and
-/// curl all handle connection-close fine.
-public final class HTTPServer: @unchecked Sendable {
-    public typealias Handler = @Sendable (HTTPRequest) async -> ResponseAction
+// MARK: - Shared parser
 
-    private let handler: Handler
-    private var listener: NWListener?
-    private let queue = DispatchQueue(label: "swiftinfer.http")
-
-    public init(handler: @escaping Handler) {
-        self.handler = handler
-    }
-
-    /// Bind and start. Returns the actual port (pass 0 to pick one).
-    @discardableResult
-    public func start(port: UInt16 = 8080) async throws -> UInt16 {
-        let parameters = NWParameters.tcp
-        parameters.allowLocalEndpointReuse = true
-        let listener = try NWListener(using: parameters, on: NWEndpoint.Port(rawValue: port) ?? .any)
-        self.listener = listener
-
-        listener.newConnectionHandler = { [weak self] connection in
-            self?.handle(connection: connection)
-        }
-
-        return try await withCheckedThrowingContinuation { cont in
-            var resumed = false
-            listener.stateUpdateHandler = { state in
-                switch state {
-                case .ready:
-                    if !resumed {
-                        resumed = true
-                        cont.resume(returning: listener.port?.rawValue ?? port)
-                    }
-                case .failed(let error):
-                    if !resumed {
-                        resumed = true
-                        cont.resume(throwing: error)
-                    }
-                default:
-                    break
-                }
-            }
-            listener.start(queue: self.queue)
-        }
-    }
-
-    public func stop() {
-        listener?.cancel()
-    }
-
-    // MARK: - Connection handling
-
-    private func handle(connection: NWConnection) {
-        connection.start(queue: queue)
-        receiveRequest(connection: connection, buffer: Data())
-    }
-
-    private func receiveRequest(connection: NWConnection, buffer: Data) {
-        connection.receive(minimumIncompleteLength: 1, maximumLength: 1 << 16) { [weak self] data, _, isComplete, error in
-            guard let self else { return }
-            var buf = buffer
-            if let data { buf.append(data) }
-
-            if let request = Self.parse(buffer: buf) {
-                self.respond(connection: connection, request: request)
-            } else if error == nil && !isComplete && buf.count < 32 << 20 {
-                // Headers or body incomplete; keep reading.
-                self.receiveRequest(connection: connection, buffer: buf)
-            } else {
-                // Malformed or oversized request.
-                let response = HTTPResponse.error(400, "Malformed request")
-                self.send(connection: connection, response: response, close: true)
-            }
-        }
-    }
-
+extension HTTPServer {
     /// Parse a complete request out of the buffer, or nil when more bytes
     /// are needed. Supports Content-Length bodies (no chunked encoding).
     static func parse(buffer: Data) -> HTTPRequest? {
@@ -197,13 +116,115 @@ public final class HTTPServer: @unchecked Sendable {
 
         return HTTPRequest(method: method, path: path, headers: headers, body: body)
     }
+}
+
+// MARK: - Server (macOS: Network.framework / Linux: POSIX sockets)
+
+/// Minimal HTTP/1.1 server - zero third-party dependencies, one request per
+/// connection (`Connection: close`). Deliberate scope: a local inference
+/// endpoint talks to one client at a time; SDKs and curl handle
+/// connection-close fine. macOS uses Apple's Network.framework; Linux uses
+/// plain POSIX sockets so the whole wire contract stays container-testable.
+public final class HTTPServer: @unchecked Sendable {
+    public typealias Handler = @Sendable (HTTPRequest) async -> ResponseAction
+
+    private let handler: Handler
+
+    #if os(macOS)
+    private var listener: NWListener?
+    private let queue = DispatchQueue(label: "swiftinfer.http")
+    #else
+    private var listenFD: Int32 = -1
+    private var running = false
+    #endif
+
+    public init(handler: @escaping Handler) {
+        self.handler = handler
+    }
+
+    /// Bind and start. Returns the actual port (pass 0 to pick one).
+    @discardableResult
+    public func start(port: UInt16 = 8080) async throws -> UInt16 {
+        #if os(macOS)
+        let parameters = NWParameters.tcp
+        parameters.allowLocalEndpointReuse = true
+        let listener = try NWListener(using: parameters, on: NWEndpoint.Port(rawValue: port) ?? .any)
+        self.listener = listener
+
+        listener.newConnectionHandler = { [weak self] connection in
+            self?.handle(connection: connection)
+        }
+
+        return try await withCheckedThrowingContinuation { cont in
+            var resumed = false
+            listener.stateUpdateHandler = { state in
+                switch state {
+                case .ready:
+                    if !resumed {
+                        resumed = true
+                        cont.resume(returning: listener.port?.rawValue ?? port)
+                    }
+                case .failed(let error):
+                    if !resumed {
+                        resumed = true
+                        cont.resume(throwing: error)
+                    }
+                default:
+                    break
+                }
+            }
+            listener.start(queue: self.queue)
+        }
+        #else
+        return try Self.startPOSIX(server: self, port: port)
+        #endif
+    }
+
+    public func stop() {
+        #if os(macOS)
+        listener?.cancel()
+        #else
+        running = false
+        if listenFD >= 0 {
+            close(listenFD)
+            listenFD = -1
+        }
+        #endif
+    }
+
+    // MARK: macOS transport (Network.framework)
+
+    #if os(macOS)
+    private func handle(connection: NWConnection) {
+        connection.start(queue: queue)
+        receiveRequest(connection: connection, buffer: Data())
+    }
+
+    private func receiveRequest(connection: NWConnection, buffer: Data) {
+        connection.receive(minimumIncompleteLength: 1, maximumLength: 1 << 16) { [weak self] data, _, isComplete, error in
+            guard let self else { return }
+            var buf = buffer
+            if let data { buf.append(data) }
+
+            if let request = HTTPServer.parse(buffer: buf) {
+                self.respond(connection: connection, request: request)
+            } else if error == nil && !isComplete && buf.count < 32 << 20 {
+                // Headers or body incomplete; keep reading.
+                self.receiveRequest(connection: connection, buffer: buf)
+            } else {
+                // Malformed or oversized request.
+                let response = HTTPResponse.error(400, "Malformed request")
+                self.send(connection: connection, response: response)
+            }
+        }
+    }
 
     private func respond(connection: NWConnection, request: HTTPRequest) {
         Task { [handler] in
             let action = await handler(request)
             switch action {
             case .complete(let response):
-                self.send(connection: connection, response: response, close: true)
+                self.send(connection: connection, response: response)
             case .stream(let status, let write):
                 self.startStream(connection: connection, status: status, write: write)
             }
@@ -211,14 +232,10 @@ public final class HTTPServer: @unchecked Sendable {
     }
 
     private func startStream(
-        connection: NWConnection, status: Int, write: @Sendable (StreamingWriter) async throws -> Void
+        connection: NWConnection, status: Int, write: @Sendable (ResponseWriter) async throws -> Void
     ) {
-        let head = "HTTP/1.1 \(status) \(HTTPResponse.statusText(status))\r\n" +
-            "Connection: close\r\n" +
-            "Content-Type: text/event-stream\r\n" +
-            "Cache-Control: no-cache\r\n" +
-            "\r\n"
-        let writer = StreamingWriter(connection: connection, queue: queue)
+        let head = Self.streamHead(status: status)
+        let writer = NWWriter(connection: connection)
         connection.send(content: Data(head.utf8), completion: .contentProcessed { error in
             guard error == nil else { connection.cancel(); return }
             Task {
@@ -232,10 +249,160 @@ public final class HTTPServer: @unchecked Sendable {
         })
     }
 
-    private func send(connection: NWConnection, response: HTTPResponse, close: Bool) {
+    private func send(connection: NWConnection, response: HTTPResponse) {
+        connection.send(content: Self.payload(response: response), completion: .contentProcessed { _ in
+            connection.cancel()
+        })
+    }
+    #endif
+
+    // MARK: Linux transport (POSIX sockets)
+
+    #if !os(macOS)
+    fileprivate static func startPOSIX(server: HTTPServer, port: UInt16) throws -> UInt16 {
+        signal(SIGPIPE, SIG_IGN)
+
+        let fd = socket(AF_INET, SOCK_STREAM, 0)
+        guard fd >= 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+
+        var reuse: Int32 = 1
+        setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &reuse, socklen_t(MemoryLayout<Int32>.size))
+
+        var addr = sockaddr_in()
+        addr.sin_family = sa_family_t(AF_INET)
+        addr.sin_port = in_port_t(port).bigEndian
+        addr.sin_addr = in_addr(s_addr: 0) // INADDR_ANY
+
+        let bindResult = withUnsafePointer(to: &addr) { ptr in
+            ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sa in
+                bind(fd, sa, socklen_t(MemoryLayout<sockaddr_in>.size))
+            }
+        }
+        guard bindResult == 0 else {
+            let code = errno
+            close(fd)
+            throw POSIXError(POSIXErrorCode(rawValue: code) ?? .EIO)
+        }
+        guard listen(fd, 16) == 0 else {
+            let code = errno
+            close(fd)
+            throw POSIXError(POSIXErrorCode(rawValue: code) ?? .EIO)
+        }
+
+        // Read back the bound port (supports port: 0).
+        var bound = sockaddr_in()
+        var boundLen = socklen_t(MemoryLayout<sockaddr_in>.size)
+        let actualPort: UInt16 = withUnsafeMutablePointer(to: &bound) { ptr in
+            ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sa in
+                getsockname(fd, sa, &boundLen)
+            }
+            return UInt16(bigEndian: bound.sin_port)
+        }
+
+        server.listenFD = fd
+        server.running = true
+
+        let thread = Thread { [weak server] in
+            server?.acceptLoop(fd: fd)
+        }
+        thread.name = "swiftinfer.http"
+        thread.start()
+
+        return actualPort
+    }
+
+    fileprivate func acceptLoop(fd: Int32) {
+        while running {
+            var clientAddr = sockaddr_in()
+            var len = socklen_t(MemoryLayout<sockaddr_in>.size)
+            let clientFD = withUnsafeMutablePointer(to: &clientAddr) { ptr in
+                ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sa in
+                    accept(fd, sa, &len)
+                }
+            }
+            guard running, clientFD >= 0 else { break }
+
+            DispatchQueue.global().async { [weak self] in
+                self?.serve(fd: clientFD)
+            }
+        }
+    }
+
+    fileprivate func serve(fd: Int32) {
+        defer { close(fd) }
+        var buffer = Data()
+        var chunk = [UInt8](repeating: 0, count: 1 << 16)
+
+        while true {
+            let n = recv(fd, &chunk, chunk.count, 0)
+            guard n > 0 else { return }
+            buffer.append(contentsOf: chunk[0..<n])
+
+            if let request = HTTPServer.parse(buffer: buffer) {
+                respond(fd: fd, request: request)
+                return
+            }
+            if buffer.count > 32 << 20 {
+                let response = HTTPResponse.error(400, "Malformed request")
+                Self.send(fd: fd, payload: Self.payload(response: response))
+                return
+            }
+        }
+    }
+
+    fileprivate func respond(fd: Int32, request: HTTPRequest) {
+        Task { [handler] in
+            let action = await handler(request)
+            switch action {
+            case .complete(let response):
+                Self.send(fd: fd, payload: Self.payload(response: response))
+            case .stream(let status, let write):
+                let headOK = Self.send(fd: fd, payload: Data(Self.streamHead(status: status).utf8))
+                if headOK {
+                    let writer = SocketWriter(fd: fd)
+                    do {
+                        try await write(writer)
+                    } catch {
+                        // Client disconnects mid-stream are normal.
+                    }
+                }
+                close(fd)
+            }
+        }
+    }
+
+    fileprivate static func send(fd: Int32, payload: Data) -> Bool {
+        payload.withUnsafeBytes { (raw: UnsafeRawBufferPointer) in
+            var offset = 0
+            while offset < payload.count {
+                #if canImport(Glibc)
+                let flags = Int32(MSG_NOSIGNAL)
+                #else
+                let flags: Int32 = 0
+                #endif
+                let n = send(fd, raw.baseAddress!.advanced(by: offset), payload.count - offset, flags)
+                if n <= 0 { return false }
+                offset += n
+            }
+            return true
+        }
+    }
+    #endif
+
+    // MARK: Shared response building
+
+    static func streamHead(status: Int) -> String {
+        "HTTP/1.1 \(status) \(HTTPResponse.statusText(status))\r\n" +
+            "Connection: close\r\n" +
+            "Content-Type: text/event-stream\r\n" +
+            "Cache-Control: no-cache\r\n" +
+            "\r\n"
+    }
+
+    static func payload(response: HTTPResponse) -> Data {
         var head = "HTTP/1.1 \(response.status) \(HTTPResponse.statusText(response.status))\r\n"
         head += "Content-Length: \(response.body.count)\r\n"
-        head += "Connection: \(close ? "close" : "keep-alive")\r\n"
+        head += "Connection: close\r\n"
         for (name, value) in response.headers.sorted(by: { $0.key < $1.key }) {
             head += "\(name): \(value)\r\n"
         }
@@ -243,8 +410,60 @@ public final class HTTPServer: @unchecked Sendable {
 
         var payload = Data(head.utf8)
         payload.append(response.body)
-        connection.send(content: payload, completion: .contentProcessed { _ in
-            connection.cancel()
-        })
+        return payload
     }
 }
+
+// MARK: - Platform writers
+
+#if os(macOS)
+final class NWWriter: ResponseWriter, @unchecked Sendable {
+    let connection: NWConnection
+
+    init(connection: NWConnection) {
+        self.connection = connection
+    }
+
+    func write(_ data: Data) async throws {
+        try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
+            connection.send(content: data, completion: .contentProcessed { error in
+                if let error { cont.resume(throwing: error) } else { cont.resume() }
+            })
+        }
+    }
+}
+#else
+final class SocketWriter: ResponseWriter, @unchecked Sendable {
+    let fd: Int32
+    private let lock = NSLock()
+
+    init(fd: Int32) {
+        self.fd = fd
+    }
+
+    func write(_ data: Data) async throws {
+        var result = 0
+        data.withUnsafeBytes { (raw: UnsafeRawBufferPointer) in
+            var offset = 0
+            while offset < data.count {
+                lock.lock()
+                #if canImport(Glibc)
+                let flags = Int32(MSG_NOSIGNAL)
+                #else
+                let flags: Int32 = 0
+                #endif
+                let n = send(fd, raw.baseAddress!.advanced(by: offset), data.count - offset, flags)
+                lock.unlock()
+                if n <= 0 {
+                    result = -1
+                    break
+                }
+                offset += n
+            }
+        }
+        if result < 0 {
+            throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+        }
+    }
+}
+#endif

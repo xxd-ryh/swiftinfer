@@ -1,6 +1,8 @@
 import Foundation
+#if canImport(MLXLMCommon)
 import Hub
 import MLXLMCommon
+#endif
 
 /// Model lifecycle: pull / list / remove, all under one cache root
 /// (`~/.cache/swiftinfer/huggingface`) so nothing is ambiguous.
@@ -16,6 +18,7 @@ public enum ModelStore {
     public static func pull(
         _ idOrAlias: String, progress: (@Sendable (Double) -> Void)? = nil
     ) async throws -> URL {
+        #if canImport(MLXLMCommon)
         let resolved = ModelRegistry.resolve(idOrAlias)
         try MemoryGuard.assertCanLoad(modelID: resolved)
 
@@ -26,6 +29,11 @@ public enum ModelStore {
             hub: hub, configuration: configuration,
             progressHandler: { p in progress?(p.fractionCompleted) }
         )
+        #else
+        throw SwiftInferError.engineUnavailable(
+            "MLX model downloads require macOS (Apple Silicon). This platform build has the MLX backend compiled out."
+        )
+        #endif
     }
 
     /// Models present in the local cache, pretty-printed ids.

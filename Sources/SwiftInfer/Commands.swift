@@ -14,6 +14,7 @@ enum ServeCommand {
         case "mock":
             engine = MockEngine()
         case "mlx":
+            #if canImport(MLXLLM)
             let modelID = modelArg ?? "qwen3:1.7b"
             let resolved = ModelRegistry.resolve(modelID)
             print("loading \(resolved) (mlx-community 4-bit)...")
@@ -27,6 +28,11 @@ enum ServeCommand {
                 print("\n\(error.localizedDescription)")
                 exit(1)
             }
+            #else
+            print("the MLX backend requires macOS on Apple Silicon (this build has MLX compiled out)")
+            print("try: swiftinfer serve --engine mock")
+            exit(2)
+            #endif
         default:
             print("unknown engine '\(engineKind)' (mock | mlx)")
             exit(2)
@@ -82,6 +88,10 @@ enum PullCommand {
 /// `swiftinfer bench` - the PRD's honesty gate: reproducible numbers or none.
 enum BenchCommand {
     static func run(_ args: [String]) async {
+        #if !canImport(MLXLLM)
+        print("bench requires the MLX backend (macOS on Apple Silicon); this build has MLX compiled out")
+        exit(2)
+        #else
         let modelID = argValue("--model", args) ?? "qwen3:0.6b"
         let runs = Int(argValue("--runs", args) ?? "3") ?? 3
         let maxTokens = Int(argValue("--max-tokens", args) ?? "128") ?? 128
@@ -121,5 +131,6 @@ enum BenchCommand {
             print("\(error.localizedDescription)")
             exit(1)
         }
+        #endif
     }
 }

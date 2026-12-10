@@ -1,6 +1,9 @@
 import XCTest
 @testable import SwiftInferHTTP
 import SwiftInfer
+#if canImport(FoundationNetworking)
+import FoundationNetworking
+#endif
 
 /// The parser contract: Content-Length bodies, Connection: close semantics.
 final class HTTPParserTests: XCTestCase {

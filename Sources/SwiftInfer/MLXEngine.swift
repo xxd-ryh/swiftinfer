@@ -1,4 +1,5 @@
 import Foundation
+#if canImport(MLXLLM)
 import Hub
 import MLXLLM
 import MLXLMCommon
@@ -103,3 +104,4 @@ public final class MLXEngine: ChatEngine, @unchecked Sendable {
         }
     }
 }
+#endif
