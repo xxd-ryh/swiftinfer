@@ -46,9 +46,11 @@ let package = Package(
             targets: ["SwiftInfer"]
         ),
         // The server: one binary, OpenAI-compatible endpoint.
+        // (Target dir is swiftinfer-cli: on case-insensitive filesystems it
+        // cannot share a name with the SwiftInfer library target.)
         .executable(
             name: "swiftinfer",
-            targets: ["swiftinfer"]
+            targets: ["swiftinfer-cli"]
         ),
     ],
     dependencies: platformDependencies,
@@ -64,7 +66,8 @@ let package = Package(
             ]
         ),
         .executableTarget(
-            name: "swiftinfer",
+            name: "swiftinfer-cli",
+            path: "Sources/swiftinfer-cli",
             dependencies: [
                 "SwiftInfer",
                 "SwiftInferHTTP",
