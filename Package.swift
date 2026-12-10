@@ -67,11 +67,11 @@ let package = Package(
         ),
         .executableTarget(
             name: "swiftinfer-cli",
-            path: "Sources/swiftinfer-cli",
             dependencies: [
                 "SwiftInfer",
                 "SwiftInferHTTP",
-            ]
+            ],
+            path: "Sources/swiftinfer-cli"
         ),
         .testTarget(
             name: "SwiftInferTests",
