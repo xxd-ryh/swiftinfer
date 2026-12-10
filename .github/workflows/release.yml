@@ -23,8 +23,8 @@ jobs:
 
       - name: Package
         run: |
-          ls -la .build/release
-          BIN="$(find .build/release -maxdepth 1 -type f -executable -name 'swiftinfer*' | head -1)"
+          ls -la .build/release/
+          BIN="$(find -L .build/release/ -maxdepth 1 -type f -executable -name 'swiftinfer*' | head -1)"
           echo "binary: $BIN"
           test -n "$BIN" || { echo "no binary found"; exit 1; }
           cp "$BIN" swiftinfer-linux-x86_64
