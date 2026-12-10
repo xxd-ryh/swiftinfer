@@ -262,7 +262,12 @@ public final class HTTPServer: @unchecked Sendable {
     fileprivate static func startPOSIX(server: HTTPServer, port: UInt16) throws -> UInt16 {
         signal(SIGPIPE, SIG_IGN)
 
-        let fd = socket(AF_INET, SOCK_STREAM, 0)
+        #if canImport(Glibc)
+        let sockStream = Int32(SOCK_STREAM.rawValue)
+        #else
+        let sockStream = SOCK_STREAM
+        #endif
+        let fd = socket(AF_INET, sockStream, 0)
         guard fd >= 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
 
         var reuse: Int32 = 1
@@ -380,7 +385,7 @@ public final class HTTPServer: @unchecked Sendable {
                 #else
                 let flags: Int32 = 0
                 #endif
-                let n = send(fd, raw.baseAddress!.advanced(by: offset), payload.count - offset, flags)
+                let n = Glibc.send(fd, raw.baseAddress!.advanced(by: offset), payload.count - offset, flags)
                 if n <= 0 { return false }
                 offset += n
             }
@@ -452,7 +457,7 @@ final class SocketWriter: ResponseWriter, @unchecked Sendable {
                 #else
                 let flags: Int32 = 0
                 #endif
-                let n = send(fd, raw.baseAddress!.advanced(by: offset), data.count - offset, flags)
+                let n = Glibc.send(fd, raw.baseAddress!.advanced(by: offset), data.count - offset, flags)
                 lock.unlock()
                 if n <= 0 {
                     result = -1
