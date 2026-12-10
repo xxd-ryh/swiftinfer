@@ -1,0 +1,53 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  build-test:
+    runs-on: macos-14  # Apple Silicon - the only platform SwiftInfer targets
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Resolve dependencies
+        run: swift package resolve
+
+      - name: Build
+        run: swift build
+
+      - name: Run tests
+        run: swift test
+
+      - name: Smoke test - mock engine end-to-end
+        run: |
+          swift run swiftinfer serve --engine mock --port 8765 &
+          SERVER_PID=$!
+          sleep 5
+
+          echo "--- /health ---"
+          curl -fsS http://127.0.0.1:8765/health | tee /dev/stderr | grep -q '"status":"ok"'
+
+          echo "--- /v1/models ---"
+          curl -fsS http://127.0.0.1:8765/v1/models | tee /dev/stderr | grep -q '"object":"list"'
+
+          echo "--- chat completion (non-stream) ---"
+          RESP=$(curl -fsS -X POST http://127.0.0.1:8765/v1/chat/completions \
+            -H 'Content-Type: application/json' \
+            -d '{"model":"mock","messages":[{"role":"user","content":"hello"}]}')
+          echo "$RESP"
+          echo "$RESP" | grep -q '"object":"chat.completion"'
+          echo "$RESP" | grep -q '"content"'
+
+          echo "--- chat completion (SSE stream) ---"
+          STREAM=$(curl -fsS -N -X POST http://127.0.0.1:8765/v1/chat/completions \
+            -H 'Content-Type: application/json' \
+            -d '{"model":"mock","stream":true,"messages":[{"role":"user","content":"hello"}]}')
+          echo "$STREAM"
+          echo "$STREAM" | grep -q 'chat.completion.chunk'
+          echo "$STREAM" | grep -q '\[DONE\]'
+
+          kill $SERVER_PID
+          echo "=== SMOKE OK ==="

@@ -1,0 +1,30 @@
+name: Release
+
+on:
+  push:
+    tags: ['v*']
+
+jobs:
+  build-release:
+    runs-on: macos-14
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build release binary
+        run: swift build -c release
+
+      - name: Package
+        run: |
+          cd .build/release
+          tar -czf ../../swiftinfer-macos-arm64.tar.gz swiftinfer
+          cd ../../
+          shasum -a 256 swiftinfer-macos-arm64.tar.gz > swiftinfer-macos-arm64.tar.gz.sha256
+
+      - name: Attach to release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            swiftinfer-macos-arm64.tar.gz
+            swiftinfer-macos-arm64.tar.gz.sha256
+          generate_release_notes: true
