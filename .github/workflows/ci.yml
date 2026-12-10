@@ -7,7 +7,7 @@ on:
 
 jobs:
   build-test:
-    runs-on: macos-latest  # Apple Silicon - the only platform SwiftInfer targets
+    runs-on: macos-15  # Apple Silicon - the only platform SwiftInfer targets
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
