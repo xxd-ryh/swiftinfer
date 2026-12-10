@@ -6,10 +6,17 @@ on:
 
 jobs:
   build-release:
-    runs-on: macos-latest
-    timeout-minutes: 60
+    # Linux hosted runners are reliably available; macOS runners can be
+    # capacity-constrained and may cancel queued jobs. Produces a prebuilt
+    # Linux binary for the linux-core lane (the fully tested platform).
+    runs-on: ubuntu-22.04
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
+
+      - uses: swift-actions/setup-swift@v2
+        with:
+          swift-version: "5.9"
 
       - name: Build release binary
         run: swift build -c release
@@ -17,14 +24,14 @@ jobs:
       - name: Package
         run: |
           cd .build/release
-          tar -czf ../../swiftinfer-macos-arm64.tar.gz swiftinfer
+          tar -czf ../../swiftinfer-linux-x86_64.tar.gz swiftinfer-cli
           cd ../../
-          shasum -a 256 swiftinfer-macos-arm64.tar.gz > swiftinfer-macos-arm64.tar.gz.sha256
+          sha256sum swiftinfer-linux-x86_64.tar.gz > swiftinfer-linux-x86_64.tar.gz.sha256
 
       - name: Attach to release
         uses: softprops/action-gh-release@v2
         with:
           files: |
-            swiftinfer-macos-arm64.tar.gz
-            swiftinfer-macos-arm64.tar.gz.sha256
+            swiftinfer-linux-x86_64.tar.gz
+            swiftinfer-linux-x86_64.tar.gz.sha256
           generate_release_notes: true
