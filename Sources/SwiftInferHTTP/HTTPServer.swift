@@ -328,51 +328,59 @@ public final class HTTPServer: @unchecked Sendable {
             guard running, clientFD >= 0 else { break }
 
             DispatchQueue.global().async { [weak self] in
-                self?.serve(fd: clientFD)
+                guard let self else { return }
+                // Blocking read of the request on this queue thread.
+                guard let request = self.readRequest(fd: clientFD) else {
+                    close(clientFD)
+                    return
+                }
+                // Respond asynchronously, closing only after the response
+                // (or stream) has been fully written.
+                Task {
+                    await self.respondAndClose(fd: clientFD, request: request)
+                }
             }
         }
     }
 
-    fileprivate func serve(fd: Int32) {
-        defer { close(fd) }
+    /// Blocking read until a full request is available, or nil on error.
+    fileprivate func readRequest(fd: Int32) -> HTTPRequest? {
         var buffer = Data()
         var chunk = [UInt8](repeating: 0, count: 1 << 16)
 
         while true {
             let n = recv(fd, &chunk, chunk.count, 0)
-            guard n > 0 else { return }
+            guard n > 0 else { return nil }
             buffer.append(contentsOf: chunk[0..<n])
 
             if let request = HTTPServer.parse(buffer: buffer) {
-                respond(fd: fd, request: request)
-                return
+                return request
             }
             if buffer.count > 32 << 20 {
                 let response = HTTPResponse.error(400, "Malformed request")
                 Self.send(fd: fd, payload: Self.payload(response: response))
-                return
+                return nil
             }
         }
     }
 
-    fileprivate func respond(fd: Int32, request: HTTPRequest) {
-        Task { [handler] in
-            let action = await handler(request)
-            switch action {
-            case .complete(let response):
-                Self.send(fd: fd, payload: Self.payload(response: response))
-            case .stream(let status, let write):
-                let headOK = Self.send(fd: fd, payload: Data(Self.streamHead(status: status).utf8))
-                if headOK {
-                    let writer = SocketWriter(fd: fd)
-                    do {
-                        try await write(writer)
-                    } catch {
-                        // Client disconnects mid-stream are normal.
-                    }
+    fileprivate func respondAndClose(fd: Int32, request: HTTPRequest) async {
+        let action = await handler(request)
+        switch action {
+        case .complete(let response):
+            Self.send(fd: fd, payload: Self.payload(response: response))
+            close(fd)
+        case .stream(let status, let write):
+            let headOK = Self.send(fd: fd, payload: Data(Self.streamHead(status: status).utf8))
+            if headOK {
+                let writer = SocketWriter(fd: fd)
+                do {
+                    try await write(writer)
+                } catch {
+                    // Client disconnects mid-stream are normal.
                 }
-                close(fd)
             }
+            close(fd)
         }
     }
 
